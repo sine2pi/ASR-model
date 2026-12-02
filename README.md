@@ -723,36 +723,127 @@ def main():
 
     loss_fn = torch.nn.CrossEntropyLoss(ignore_index=0)
 
-    train_and_evaluate(
-        model=model,
-        tokenizer=tokenizer,
-        train_loader=train_dataloader,
-        eval_loader=eval_dataloader,
-        optimizer=optimizer,
-        scheduler=scheduler,
-        loss_fn=loss_fn,
-        metric_fn=metrics_fn,
-        max_steps=100,
-        device="cuda",
-        acc_steps=1,
-        clear_cache=False,
-        log_interval=10,
-        eval_interval=10,
-        save_interval=0,
-        warmup_interval=10,
-        checkpoint_dir=log_dir,
-        log_dir=log_dir,
-        generate=False,
-        clip_grad_norm=0.0,
-    )
+class MaxFactor(torch.optim.Optimizer):
+    __version__ = "1.0"
 
-    print(f"Train dataset size: {len(train_dataset)}")
-    print(f"Test dataset size: {len(test_dataset)}")
-    print(f"Trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
-    print(f"Total parameters: {sum(p.numel() for p in model.parameters()):,}")
+    def __init__(self, params, lr=0.025, b_decay=-0.8, eps=(1e-8, 1e-8), d=1.0, decay=0.01, gamma=0.99, max=False, bias=1, 
+                 min_lr=1e-9, clip=False, cap=0.0):
+        
+        defaults = dict(lr=lr, b_decay=b_decay, eps=eps, d=d, decay=decay, 
+                        gamma=gamma, max=max, bias=bias, min_lr=min_lr, clip=clip, cap=cap)
+                        
+        super().__init__(params=params, defaults=defaults)
 
-if __name__ == "__main__":
-    main()
+    @staticmethod
+    def _rms(tensor):
+        return tensor.norm() / (tensor.numel() ** 0.5)
 
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            p_grad, grads, row_v, col_v, v, state_steps = [], [], [], [], [], []
+            eps1, eps2 = group["eps"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                if grad.dtype in {torch.float16, torch.bfloat16}:
+                    grad = grad.float()
+
+                state = self.state[p]
+                if len(state) == 0:
+                    state["step"] = torch.tensor(0.0, dtype=torch.float32)
+                    if p.grad.dim() > 1:
+                        row_shape, col_shape = list(p.grad.shape), list(p.grad.shape)
+                        row_shape[-1], col_shape[-2] = 1, 1
+                        state["row_var"], state["col_var"] = p.grad.new_zeros(row_shape), p.grad.new_zeros(col_shape)
+                    state["v"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                    state["RMS"] = self._rms(p).item()
+
+                row_v.append(state.get("row_var", None))
+                col_v.append(state.get("col_var", None))
+                v.append(state["v"])
+                state_steps.append(state["step"])
+                p_grad.append(p)
+                grads.append(grad)
+
+            for i, param in enumerate(p_grad):
+                
+                grad = grads[i]
+                state = self.state[param]
+
+                if group["max"]:
+                    grad = -grad
+                step_t, row_var, col_var, vi = state_steps[i], row_v[i], col_v[i], v[i]
+
+                if eps1 is None:
+                    eps1 = torch.finfo(param.dtype).eps
+                    
+                step_t += 1
+                step_float = step_t.item()
+                
+                # beta_t = min(0.999, max(0.001, step_float ** group["b_decay"]))
+                beta_t = step_float ** group["b_decay"]
+
+                state["RMS"] = self._rms(param).item()
+                
+                # rho_t = min(group["lr"], 1 / (step_float ** 0.5))
+                rho_t = max(group["min_lr"], min(group["lr"], 1.0 / (step_float ** 0.5)))
+                alpha = max(eps2, param.norm(2).item() / (param.numel() ** 0.5)) * rho_t
+
+                if group["decay"] != 0:
+                    param.mul_(1 - group["lr"] * group["decay"])
+
+                if grad.dim() > 1:
+                    row_mean = torch.norm(grad, dim=-1, keepdim=True).square_().div_(grad.size(-1) + 1e-8)
+                    row_var.lerp_(row_mean, beta_t)
+                    col_mean = torch.norm(grad, dim=-2, keepdim=True).square_().div_(grad.size(-2) + 1e-8)
+                    col_var.lerp_(col_mean, beta_t)
+
+                    var_est = row_var @ col_var 
+                    # var_est = row_var * col_var
+
+                    max_row_var = row_var.max(dim=-2, keepdim=True)[0]  
+                    var_est.div_(max_row_var.clamp_(min=eps1))
+                else:
+                    vi.mul_(group["gamma"]).add_(grad ** 2, alpha=1 - group["gamma"])
+                    var_est = vi
+
+                update = var_est.clamp_(min=eps1 * eps1).rsqrt_().mul_(grad)
+                # update = update.div_(torch.norm(update, float('inf')).clamp_(min=eps1))
+
+                inf_norm = torch.norm(update, float('inf'))
+                if inf_norm > 0:
+                    update.div_(inf_norm.clamp_(min=eps1))
+
+                denom = max(1.0, update.norm(2).item() / ((update.numel() ** 0.5) * group["d"]))
+
+                if param.dim() < 3 or group["bias"] == 1:
+                    scale = update.abs().max(dim=-1, keepdim=True)[0]
+                    final_direction = update.sign() * scale
+                elif param.dim() > 2 or group["bias"] == 2:
+                    scale = torch.median(update.abs(), dim=-1, keepdim=True)[0]   
+                    # scale = torch.median(update.abs(), dim=-1, keepdim=True).values  
+
+                    final_direction = update.sign() * scale
+                step_size = alpha / denom
+                      
+                if group["clip"]:
+                    param_rms = torch.norm(param) / (param.numel() ** 0.5)
+                    max_allowed_step = param_rms * group["cap"]
+                    
+                    update_rms = (torch.norm(final_direction * step_size) / 
+                                 (final_direction.numel() ** 0.5))
+                    if update_rms > max_allowed_step:
+                        step_size = step_size * (max_allowed_step / (update_rms + 1e-8))
+
+                param.add_(final_direction, alpha=-step_size)
+
+        return loss
 
 ```
