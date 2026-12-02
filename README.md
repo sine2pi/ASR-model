@@ -1,6 +1,5 @@
 ``` python 
 
-
 THETA = 30000.0
 
 @dataclass
@@ -92,57 +91,6 @@ class ConvLite(nn.Module):
         x = n.point2(x)
         x = n.dropout(x)
         return residual + x
-
-class AudioEncoder(nn.Module):
-    def __init__(n, mels, dims, head, layer, act, n_type, norm=False, enc=False):
-        super().__init__()
-
-        n.norm = get_norm(n_type, dims) if norm else nn.Identity()
-        n.local_norm = get_norm("localnorm", dims) if norm else nn.Identity()        
-        act_fn = get_activation(act)
-
-        n.conv1 = nn.Sequential(
-            nn.Conv1d(mels, dims, kernel_size=3, stride=1, padding=1),
-             n.norm
-             )
-        n.conv2 = nn.Sequential(
-            nn.Conv1d(1, dims, kernel_size=3, stride=1, padding=1), 
-            n.local_norm
-            )
-
-        n.audio = lambda length, dims: sinusoids(length, dims, THETA)
-        n.EncoderLayer = nn.TransformerEncoderLayer(d_model=dims, nhead=head, batch_first=True) if enc else nn.Identity()
-
-        n.encoder = nn.ModuleList()
-        for _ in range(layer):
-            n.encoder.append(nn.Sequential(
-                act_fn, weight_norm(nn.Conv1d(dims, dims, kernel_size=3, padding=1)),
-                LayerNorm(dims), 
-                ConvLite(dims, kernel_size=15), 
-                act_fn,
-                nn.Conv1d(dims, dims, kernel_size=3, stride=1, padding=1, groups=dims), act_fn, nn.Dropout(0.1)))
-
-    def _process_feature(n, x):
-        if x.dim() == 2:
-            x = x.unsqueeze(0)   
-        if x.shape[1] > 1:      
-            x = n.conv1(x)
-        else:
-            x = n.conv2(x)
-
-        for layer in n.encoder:
-            x = layer(x)
-
-        x = x.permute(0, 2, 1).contiguous().to(device, dtype)
-        x = x + n.audio(x.shape[1], x.shape[-1]).to(device, dtype)
-        x = n.norm(x)
-        return n.EncoderLayer(x)
-               
-    def forward(n, x):
-        if isinstance(x, TensorDict):
-            return x.apply(n._process_feature)
-        else:
-            return n._process_feature(x)
 
 class rotary(nn.Module):
     def __init__(n, dims, head):
@@ -589,7 +537,54 @@ class processor(nn.Module):
         n.register_buffer("mask", torch.empty(ctx, ctx).fill_(-np.inf).triu_(1), persistent=False)
         n._dbg_done = False
 
-    def forward(n, x, xa=None, seq=False) -> Tensor:
+        n.norm = get_norm(n_type, dims) if norm else nn.Identity()
+        n.local_norm = get_norm("localnorm", dims) if norm else nn.Identity()        
+        act_fn = get_activation(act)
+
+        n.conv1 = nn.Sequential(
+            nn.Conv1d(mels, dims, kernel_size=3, stride=1, padding=1),
+             n.norm
+             )
+        n.conv2 = nn.Sequential(
+            nn.Conv1d(1, dims, kernel_size=3, stride=1, padding=1), 
+            n.local_norm
+            )
+
+        n.audio = lambda length, dims: sinusoids(length, dims, THETA)
+        n.EncoderLayer = nn.TransformerEncoderLayer(d_model=dims, nhead=head, batch_first=True) if enc else nn.Identity()
+
+        n.encoder = nn.ModuleList()
+        for _ in range(layer):
+            n.encoder.append(nn.Sequential(
+                act_fn, weight_norm(nn.Conv1d(dims, dims, kernel_size=3, padding=1)),
+                LayerNorm(dims), 
+                ConvLite(dims, kernel_size=15), 
+                act_fn,
+                nn.Conv1d(dims, dims, kernel_size=3, stride=1, padding=1, groups=dims), act_fn, nn.Dropout(0.1)))
+
+    def _process_feature(n, x):
+        if x.dim() == 2:
+            x = x.unsqueeze(0)   
+        if x.shape[1] > 1:      
+            x = n.conv1(x)
+        else:
+            x = n.conv2(x)
+
+        for layer in n.encoder:
+            x = layer(x)
+
+        x = x.permute(0, 2, 1).contiguous().to(device, dtype)
+        x = x + n.audio(x.shape[1], x.shape[-1]).to(device, dtype)
+        x = n.norm(x)
+        return n.EncoderLayer(x)
+
+    def forward(n, x, xa, seq=False) -> Tensor:
+
+        if isinstance(xa, TensorDict):
+            xa = xa.apply(n._process_feature)
+        else:
+            xa = n._process_feature(xa)
+
         blend = torch.sigmoid(n.blend)
         mask = n.mask[:x.shape[1], :x.shape[1]]
 
@@ -646,9 +641,10 @@ class Model(nn.Module):
             'c': aborc(waveform, pitch, spectrogram),
             'pt': pitch_tokens,
             }, batch_size=fx.shape[0])
-
+        
+        xa = xa.apply(lambda tensor: tensor if tensor is not None else None)
         x = text_ids
-        xa = n.enc(no_none(xa))
+
         output = n.processor(x, xa, seq=False)
 
         loss = None
@@ -759,4 +755,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 ```
