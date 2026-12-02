@@ -26,23 +26,6 @@ _setup_tf32()
 THETA = 30000.0
 PATH = './cache'
 
-
-# For a 1D parameter (like a bias vector), update.abs().max(dim=-1, keepdim=True)[0] finds the single largest absolute 
-# value in the entire update vector and broadcasts it so every element of the 1D parameter is updated by the same 
-# magnitude, determined by the most extreme value. Acts as a strong form of regularization, forcing all biases in a layer to move in unison.
-# for the 2D weight matrix, update.abs().max(dim=-1, keepdim=True)[0] finds the maximum absolute value per row.
-# The direction of the update for each individual bias term (+ or -) is still determined by its own gradient, via update.sign(). This creates a small bias for outliers.
-# The "outliers" that the max update amplifies are not statistical noise when we consider pitch. (good for pitch bad for spectrograms)
-# The median update filters these signals (good for spectrograms bad for pitch).
-# The max update uses the single largest gradient signal and forces the group (all biases in a layer) to react strongly. It treats these spikes as the most important thing to learn from in that step.
-# The median update from the pitch event is treated as an outlier and ignored. 
-
-# compensate in the jump sheath layer and also .. Is it overfitting or just fast? Using the jump shortcut to offset an aggressive optimizer is a reasonable stopgap and then there is also Abbynormal.
-
-# notes /idea : 
- # A sign-based update whose magnitude comes from the row maximum (amplify outliers, for pitch-like signals) or row median (suppress them, for spectrogram like signals). Observed: fast convergence, noisy gradients, consistent with signbased updates. noisier the faster convergence .makes sense
-
-
 @dataclass
 class Dimensions:
     tokens: int
@@ -221,13 +204,6 @@ class rotary(nn.Module):
         else: 
             f = torch.polar(m, f)
 
-# Use f0 (or f0 converted to tokens.. pitch tokens) as the magnitude in rotary embeddings (polar(‖xa‖, θ)), so dataset feature (frequency of voices during speech) scale attention instead of only rotating it. 
-        #Status: Explored several ways to bound/learn the magnitude (raw norm, linear, sigmoid). 
-# ‖xa‖ is one number per audio frame, roughly its energy. Energy tracks arousal but it says little about valence, and emotion in speech is mostly carried by pitch contour, rhythm and voice quality. So this version could plausibly separate loud and intense
-# from quiet but probably not the full emotional range.
-# It means emotion related signal changes how strongly positions attend to each other, not just what gets added to the embedding.
-# my pitch work already points at something.. audiofunc.py and rotary.py have F0 and pitch-bias code. Feeding pitch or prosody features into m (or into the angle f) is closer to my sounds are not random intuition than the raw norm.
-        
         x1 = x[..., :f.shape[-1]*2]
         x2 = x[..., f.shape[-1]*2:]
         s = x1.shape
@@ -236,9 +212,7 @@ class rotary(nn.Module):
         x1 = torch.view_as_real(x1).flatten(-2)
         x1 = x1.view(s)
         return torch.cat([x1.type_as(x), x2], dim=-1)
-
-
-
+    
 class OneShot(nn.Module):
     def __init__(n, dims: int, head: int, scale: float = 0.3, features: Optional[List[str]] = None):
         super().__init__()
@@ -418,7 +392,7 @@ class MPNet(nn.Module):
     def forward(n, pooled):
         return F.softmax(n.net(pooled), dim=-1)
 
-class MSheath(nn.Module):
+class myelin(nn.Module):
     def __init__(n, dims, head, layer, mini_hc, rate):
         super().__init__()
         n.layer = layer
@@ -523,7 +497,6 @@ class MSheath(nn.Module):
                 jump_w = n.jump_s[min(jdist-1, 2)]               
                 jump_i = jump_w * orig_x + (1-jump_w) * mem_w.expand(-1, ctx, -1)
                 x = x + (jump_i * jump_g) 
-                
                 i = i_next
                 history.append({'layer': i, 'status': 'jumped_to'})
             else:
@@ -606,7 +579,7 @@ class residual(nn.Module):
         
         n.attn = attention(dims, head, layer, n_type=n_type)
         n.router = router(dims, num_types=num_types)
-        n.jump = MSheath(dims, head, layer, mini_hc=False, rate=num_types)
+        n.jump = myelin(dims, head, layer, mini_hc=False, rate=num_types)
 
         n.mlp = nn.Sequential(n.ln, tgate(dims, num_types=num_types), 
                               nn.Linear(dims, dims*num_types), get_activation(act), nn.Linear(dims*num_types, dims), n.ln)
@@ -656,7 +629,7 @@ class processor(nn.Module):
 
         for idx, i in enumerate(n.block):
 
-            a = i(x, xa=None, mask=mask, pt=pt) # it's my code i can write it however i like  fuck yall
+            a = i(x, xa=None, mask=mask, pt=pt)
             b = i(x=a, xa=i(x=xa['a'], xa=xa['b'], mask=None, pt=pt), mask=mask, pt=pt)
             c = i(x=b, xa=i(x=xa['b'], xa=xa['c'], mask=None, pt=pt), mask=mask, pt=pt)
             d = i(x=c, xa=i(x=xa['c'], xa=xa['a'], mask=None, pt=pt), mask=mask, pt=pt)
@@ -732,7 +705,7 @@ def main():
         "mels": 128
     }
 
-    param = Dimensions(tokens=40000, mels=128, dims=512, head=4, layer=4, act="relu", n_type="AbbyNormal")
+    param = Dimensions(tokens=40000, mels=128, dims=1024, head=4, layer=4, act="gelu", n_type="AbbyNormal")
     dataset = prepare_datasets(metadata_file, data_dir, tokenizer, extract_args=extract_args)
     train_size = int(0.8 * len(dataset))
     test_size = len(dataset) - train_size
