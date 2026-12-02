@@ -520,7 +520,7 @@ class residual(nn.Module):
         return x + n.mlp(x).to(device, dtype)
 
 class processor(nn.Module):
-    def __init__(n, tokens, mels, dims, head, layer, act, n_type, ctx=2048): 
+    def __init__(n, tokens, mels, dims, head, layer, act, n_type, ctx=2048, norm=False, enc=False): 
         super().__init__()
 
         n.dims = dims
@@ -532,7 +532,7 @@ class processor(nn.Module):
         n.blend = nn.Parameter(torch.tensor(0.5), requires_grad=True)
 
         n.block: Iterable[residual] = nn.ModuleList(
-            [residual(dims, head, layer, act, n_type) for _ in range(layer)]) 
+            [residual(dims, head, layer, act, n_type, num_types=3) for _ in range(layer)]) 
         
         n.register_buffer("mask", torch.empty(ctx, ctx).fill_(-np.inf).triu_(1), persistent=False)
         n._dbg_done = False
@@ -623,8 +623,6 @@ class Model(nn.Module):
             act=param.act,
             n_type=param.n_type,
             )
-
-        n.enc = AudioEncoder(param.mels, param.dims, param.head, param.layer, param.act, param.n_type, norm=False, enc=False)
 
         n.layer = 0
         for name, module in n.named_modules():
@@ -755,5 +753,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 ```
